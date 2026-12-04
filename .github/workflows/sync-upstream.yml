@@ -26,19 +26,26 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: 配置同步身份
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: 拉取并合并上游 main
+      - name: 准备上游稳定版本
         id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           git remote add upstream https://github.com/maillab/cloud-mail.git
-          git fetch upstream main
+          release=$(gh api repos/maillab/cloud-mail/releases/latest --jq .tag_name)
+          [[ "$release" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "未找到有效的上游正式版本"; exit 1; }
+          git fetch --no-tags upstream "refs/tags/$release:refs/cloud-mail-source/$release"
+          target="refs/cloud-mail-source/$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
 
-          if git merge-base --is-ancestor upstream/main HEAD; then
+          if git merge-base --is-ancestor "$target" HEAD; then
             echo "updated=false" >> "$GITHUB_OUTPUT"
             echo "上游没有新提交，无需同步。" >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -46,16 +53,16 @@ jobs:
 
           fork_head=$(git rev-parse HEAD)
 
-          # 以 upstream/main 为基底构造合并内容，但 .github/workflows/ 保留 fork 自己的版本。
+          # 以最新上游正式版本为基底构造合并内容，但 .github/workflows/ 保留 fork 自己的版本。
           # 原因有二：
           #   1) GITHUB_TOKEN 没有 workflows 权限，若推送内容包含 .github/workflows/ 变更，
           #      GitHub 会直接拒绝推送（"without `workflows` permission"）；
           #   2) deploy-cloudflare.yml 含 fork 定制的部署配置闸门，不应被上游覆盖。
-          git checkout -B sync-tmp upstream/main
+          git checkout -B sync-tmp "$target"
           git checkout "$fork_head" -- .github/workflows/
           # 上游新增的 workflow 文件同样不引入（以 fork_head 为基准，
           # 只会命中上游有、fork 没有的文件，不会误删 fork 自有的 sync-upstream.yml）
-          git diff --name-only --diff-filter=A "$fork_head" upstream/main -- .github/workflows/ \
+          git diff --name-only --diff-filter=A "$fork_head" "$target" -- .github/workflows/ \
             | while IFS= read -r f; do
                 [ -n "$f" ] && git rm -f -- "$f"
               done
@@ -63,19 +70,103 @@ jobs:
           git commit --allow-empty -m "sync: keep fork .github/workflows"
 
           git checkout -B main "$fork_head"
-          if ! git merge --no-edit sync-tmp; then
-            conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ', ')
-            git merge --abort || true
-            echo "::error::上游合并遇到冲突，已停止并保留 main。冲突文件：${conflicts:-无法自动合并}"
-            exit 1
+          if ! git merge --no-commit --no-ff sync-tmp; then
+            conflict=$(git diff --name-only --diff-filter=U)
+            if [ "$conflict" != "mail-worker/wrangler.toml" ]; then
+              git merge --abort || true
+              echo "::error::存在无法安全自动处理的合并冲突；未更改 main。"
+              exit 1
+            fi
+            # Only reconcile conflicts confined to the [vars] body. Preserve all
+            # site-specific variables by using the corresponding fork fragment.
+            python3 - <<'PYMERGE'
+          import re, subprocess, tomllib
+          from pathlib import Path
+          p = Path('mail-worker/wrangler.toml')
+          text = p.read_text()
+          fork = tomllib.loads(subprocess.check_output(['git','show',f':2:{p}'],text=True))
+          start = text.index('[vars]')
+          end = re.search(r'^\s*\[\[?[^\]\n]+\]\]?\s*$', text[start+6:], flags=re.M)
+          end = start+6+end.start() if end else len(text)
+          prefix, body, suffix = text[:start], text[start:end], text[end:]
+          if any('<<<<<<<' in v or '>>>>>>>' in v for v in (prefix,suffix)):
+              raise SystemExit('Non-vars Wrangler conflicts need manual review.')
+          body, count = re.subn(r'^<<<<<<< HEAD\n(.*?)^=======\n.*?^>>>>>>> [^\n]+\n', r'\1', body, flags=re.M|re.S)
+          if not count or '<<<<<<<' in body:
+              raise SystemExit('Cannot resolve Wrangler vars safely.')
+          merged = tomllib.loads(prefix+body+suffix)
+          for k in ('routes','vars','name','workers_dev','d1_databases','kv_namespaces','r2_buckets'):
+              if merged.get(k) != fork.get(k):
+                  raise SystemExit(f'Production Wrangler setting changed: {k}')
+          p.write_text(prefix+body+suffix)
+          PYMERGE
+            git add mail-worker/wrangler.toml
           fi
 
-          git push origin HEAD:main
+          git diff --cached --check
+          git commit -m "sync: Cloud Mail $release"
+          changed=$(git diff --name-only "$fork_head" HEAD)
+          if grep -Eiq '(^\.github/|(^|/)wrangler[^/]*\.(toml|jsonc?)$|(^|/)(init|entity|migrations?)/|\.sql$|^mail-worker/src/(service/(login|user|setting|auth)-service\.js|middleware/))' <<< "$changed"; then
+            echo "publish=review" >> "$GITHUB_OUTPUT"
+            echo "上游 $release 含数据库、登录或部署配置变更，只生成审查分支，不自动上线。" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "publish=auto" >> "$GITHUB_OUTPUT"
+          fi
           echo "updated=true" >> "$GITHUB_OUTPUT"
-          echo "已将上游更新合并到 fork 的 main。" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 安装 Node.js
+        if: steps.merge.outputs.updated == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: 安装 pnpm
+        if: steps.merge.outputs.updated == 'true'
+        uses: pnpm/action-setup@v4.1.0
+        with:
+          version: 11
+
+      - name: 构建验证
+        if: steps.merge.outputs.updated == 'true'
+        env:
+          WRANGLER_SEND_METRICS: "false"
+        run: |
+          pnpm --dir mail-vue install --frozen-lockfile --ignore-scripts
+          pnpm --dir mail-worker install --frozen-lockfile --ignore-scripts
+          pnpm --dir mail-vue run build
+          # Validate bundling locally with fork config and the real bindings.
+          # The Vue build is already done; omit the redundant Wrangler build hook.
+          cd mail-worker
+          trap 'rm -f wrangler.sync-check.toml' EXIT
+          python3 - <<'PYBUILD'
+          import re
+          from pathlib import Path
+          config = Path('wrangler.toml').read_text()
+          config = re.sub(r'^\[build\][^\n]*\n(?:(?!^\[)[^\n]*\n)*', '', config, count=1, flags=re.M)
+          Path('wrangler.sync-check.toml').write_text(config)
+          PYBUILD
+          pnpm exec wrangler deploy --dry-run --config wrangler.sync-check.toml --outdir "$RUNNER_TEMP/cloud-mail-bundle"
+
+      - name: 保存预览或发布通过验证的版本
+        if: steps.merge.outputs.updated == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ steps.merge.outputs.release }}
+          PUBLISH: ${{ steps.merge.outputs.publish }}
+        run: |
+          gh auth setup-git
+          if [ "$PUBLISH" = "review" ]; then
+            branch="upstream-review/$RELEASE"
+            if ! git ls-remote --exit-code --heads origin "refs/heads/$branch" >/dev/null; then
+              git push origin "HEAD:refs/heads/$branch"
+            fi
+            exit 0
+          fi
+          git push origin HEAD:main
+          echo "已将通过验证的上游 $RELEASE 同步到 main。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 有新代码时触发 Cloudflare 部署
-        if: steps.merge.outputs.updated == 'true'
+        if: steps.merge.outputs.updated == 'true' && steps.merge.outputs.publish == 'auto'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || vars.CLOUDFLARE_API_TOKEN }}
